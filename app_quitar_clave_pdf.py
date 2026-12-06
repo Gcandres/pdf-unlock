@@ -1,7 +1,7 @@
 import io
 import os
 import streamlit as st
-from pypdf import PdfReader, PdfWriter
+import pikepdf
 
 st.set_page_config(
     page_title="Quitar Contraseña a PDF",
@@ -12,54 +12,43 @@ st.set_page_config(
 
 def quitar_password_pdf(archivo_bytes: bytes, password: str) -> tuple[bool, str, bytes | None, int]:
     """
-    Intenta abrir y reescribir un PDF sin cifrado.
-    Retorna: (exito, mensaje, bytes_pdf_sin_clave, num_paginas)
+    Desbloquea PDFs con cifrado antiguo (RC4) o moderno (AES-128/AES-256),
+    elimina restricciones de permisos y limpia firmas/bloqueos al reescribir.
     """
+    clave = password.strip() if password else ""
+
     try:
-        reader = PdfReader(io.BytesIO(archivo_bytes))
-        num_paginas = len(reader.pages)
+        # Intenta abrir con la contraseña proporcionada (o vacía si solo tiene permisos bloqueados)
+        with pikepdf.open(io.BytesIO(archivo_bytes), password=clave) as pdf:
+            num_paginas = len(pdf.pages)
 
-        if reader.is_encrypted:
-            # Si el usuario no escribió contraseña, intentamos clave vacía por si solo tenía permisos bloqueados
-            clave_a_probar = password if password else ""
-            resultado = reader.decrypt(clave_a_probar)
+            # Eliminar firmas digitales o campos de firma bloqueados si existen en el AcroForm
+            if "/AcroForm" in pdf.Root:
+                acroform = pdf.Root["/AcroForm"]
+                if "/SigFlags" in acroform:
+                    del acroform["/SigFlags"]
 
-            if resultado == 0:
-                return (
-                    False,
-                    "Contraseña incorrecta o el PDF requiere una clave de apertura válida.",
-                    None,
-                    num_paginas,
-                )
+            buffer_salida = io.BytesIO()
+            # Al guardar sin parámetros de encryption, pikepdf guarda el PDF completamente sin contraseña ni restricciones
+            pdf.save(buffer_salida)
+            buffer_salida.seek(0)
 
-        writer = PdfWriter()
-        for pagina in reader.pages:
-            writer.add_page(pagina)
+            return (
+                True,
+                "PDF desbloqueado correctamente. Ya puedes descargarlo sin contraseña ni restricciones.",
+                buffer_salida.getvalue(),
+                num_paginas,
+            )
 
-        # Copiar metadatos básicos si existen y no están bloqueados
-        if reader.metadata:
-            try:
-                metadatos_limpios = {
-                    k: v for k, v in reader.metadata.items() if isinstance(v, str)
-                }
-                if metadatos_limpios:
-                    writer.add_metadata(metadatos_limpios)
-            except Exception:
-                pass
-
-        buffer_salida = io.BytesIO()
-        writer.write(buffer_salida)
-        buffer_salida.seek(0)
-
+    except pikepdf.PasswordError:
         return (
-            True,
-            "PDF desbloqueado correctamente. Ya puedes descargarlo sin contraseña.",
-            buffer_salida.getvalue(),
-            num_paginas,
+            False,
+            "Contraseña incorrecta. Verifica que no tenga espacios extra o prueba con otro número de documento.",
+            None,
+            0,
         )
-
     except Exception as e:
-        return False, f"Error al procesar el PDF: {str(e)}", None, 0
+        return False, f"No se pudo procesar el PDF: {str(e)}", None, 0
 
 
 # --- ESTADO DE SESIÓN ---
@@ -74,10 +63,10 @@ if "estado_ok" not in st.session_state:
 
 
 # --- INTERFAZ WEB ---
-st.title("🔓 Quitar Contraseña a PDF")
+st.title("🔓 Quitar Contraseña y Restricciones a PDF")
 st.write(
-    "Sube un PDF protegido, escribe su contraseña y descarga una copia sin contraseña "
-    "directamente desde tu navegador."
+    "Compatible con cifrados antiguos y modernos (AES-256), certificados bancarios, "
+    "extractos y documentos con restricciones de edición o firmas."
 )
 
 archivo_subido = st.file_uploader(
@@ -87,14 +76,14 @@ archivo_subido = st.file_uploader(
 )
 
 password_input = st.text_input(
-    "Contraseña del PDF",
+    "Contraseña del PDF (déjalo vacío si solo tiene bloqueo de edición/impresión)",
     type="password",
     placeholder="Escribe la contraseña actual del documento"
 )
 
 if archivo_subido is not None:
     if st.button("🔓 Quitar Contraseña", type="primary"):
-        with st.spinner("Procesando PDF..."):
+        with st.spinner("Desbloqueando PDF..."):
             exito, mensaje, pdf_limpio, paginas = quitar_password_pdf(
                 archivo_subido.getvalue(),
                 password_input
